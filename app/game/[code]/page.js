@@ -3,7 +3,10 @@
 import { useEffect, useState, useCallback } from 'react';
 import { useParams, useSearchParams } from 'next/navigation';
 import { supabase } from '../../../lib/supabase';
-import { calculateRoundResults } from '../../../lib/scenarios';
+import {
+  calculateRoundResults,
+  getAvailableChoicesForActor,
+} from '../../../lib/scenarios';
 import {
   Copy,
   Check,
@@ -20,6 +23,11 @@ import {
   Coins,
   Award,
   Activity,
+  Newspaper,
+  Send,
+  MessageSquare,
+  Clock,
+  Monitor,
 } from 'lucide-react';
 
 export default function GameRoomPage() {
@@ -32,6 +40,7 @@ export default function GameRoomPage() {
   const [actors, setActors] = useState([]);
   const [cards, setCards] = useState([]);
   const [decisions, setDecisions] = useState([]);
+  const [messages, setMessages] = useState([]);
   const [loading, setLoading] = useState(true);
   const [copied, setCopied] = useState(false);
 
@@ -42,8 +51,16 @@ export default function GameRoomPage() {
   const [showSecret, setShowSecret] = useState(true);
   const [submitting, setSubmitting] = useState(false);
 
-  // Tur özet notları
-  const [roundSummaryNotes, setRoundSummaryNotes] = useState([]);
+  // Projeksiyon Modu (Yönetici için)
+  const [projectorMode, setProjectorMode] = useState(false);
+
+  // Diplomasi Mesajlaşma State'leri
+  const [msgReceiverId, setMsgReceiverId] = useState('ALL');
+  const [msgText, setMsgText] = useState('');
+  const [sendingMsg, setSendingMsg] = useState(false);
+
+  // Geri Sayım Sayacı
+  const [secondsLeft, setSecondsLeft] = useState(null);
 
   const fetchAllData = useCallback(async () => {
     if (!roomCode) return;
@@ -60,30 +77,39 @@ export default function GameRoomPage() {
 
     setGame(gameData);
 
-    const [{ data: actorsData }, { data: cardsData }, { data: decData }] =
-      await Promise.all([
-        supabase
-          .from('actors')
-          .select('*')
-          .eq('game_id', gameData.id)
-          .order('id', { ascending: true }),
-        supabase
-          .from('event_cards')
-          .select('*')
-          .eq('game_id', gameData.id)
-          .order('round_number', { ascending: true }),
-        supabase
-          .from('decisions')
-          .select('*')
-          .eq('game_id', gameData.id)
-          .eq('round_number', gameData.current_round),
-      ]);
+    const [
+      { data: actorsData },
+      { data: cardsData },
+      { data: decData },
+      { data: msgData },
+    ] = await Promise.all([
+      supabase
+        .from('actors')
+        .select('*')
+        .eq('game_id', gameData.id)
+        .order('id', { ascending: true }),
+      supabase
+        .from('event_cards')
+        .select('*')
+        .eq('game_id', gameData.id)
+        .order('round_number', { ascending: true }),
+      supabase
+        .from('decisions')
+        .select('*')
+        .eq('game_id', gameData.id)
+        .eq('round_number', gameData.current_round),
+      supabase
+        .from('messages')
+        .select('*')
+        .eq('game_id', gameData.id)
+        .order('created_at', { ascending: true }),
+    ]);
 
     setActors(actorsData || []);
     setCards(cardsData || []);
     setDecisions(decData || []);
+    setMessages(msgData || []);
 
-    // Tarayıcıda kayıtlı oyuncu aktörünü geri yükle
     const savedActorId = localStorage.getItem(`sim_actor_${roomCode}`);
     if (savedActorId && actorsData?.some((a) => a.id === savedActorId)) {
       setSelectedActorId(savedActorId);
@@ -95,6 +121,24 @@ export default function GameRoomPage() {
   useEffect(() => {
     fetchAllData();
   }, [fetchAllData]);
+
+  // Geri sayım sayacı hesaplama
+  useEffect(() => {
+    if (!game?.timer_ends_at) {
+      setSecondsLeft(null);
+      return;
+    }
+    const updateTimer = () => {
+      const diff = Math.max(
+        0,
+        Math.floor((new Date(game.timer_ends_at).getTime() - Date.now()) / 1000)
+      );
+      setSecondsLeft(diff);
+    };
+    updateTimer();
+    const interval = setInterval(updateTimer, 1000);
+    return () => clearInterval(interval);
+  }, [game?.timer_ends_at]);
 
   // Realtime abonelik
   useEffect(() => {
@@ -120,6 +164,11 @@ export default function GameRoomPage() {
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'decisions', filter: `game_id=eq.${game.id}` },
+        () => fetchAllData()
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'messages', filter: `game_id=eq.${game.id}` },
         () => fetchAllData()
       )
       .subscribe();
@@ -161,7 +210,7 @@ export default function GameRoomPage() {
     fetchAllData();
   };
 
-  // Yönetici: Oyunu başlat -> 1. Tur Olay Kartı Fazına geç
+  // Yönetici: Oyunu başlat -> 1. Tur Olay Kartı Fazı
   const handleStartGame = async () => {
     await supabase
       .from('games')
@@ -170,7 +219,7 @@ export default function GameRoomPage() {
     fetchAllData();
   };
 
-  // Yönetici: Mevcut turun olay kartını çek ve aç
+  // Yönetici: Olay kartını aç ve müzakere sayacını (3 dk) başlat
   const handleRevealCard = async () => {
     const currentCard = cards.find((c) => c.round_number === game.current_round);
     if (currentCard) {
@@ -179,10 +228,42 @@ export default function GameRoomPage() {
         .update({ is_revealed: true })
         .eq('id', currentCard.id);
     }
+    const timerTarget = new Date(Date.now() + 3 * 60 * 1000).toISOString();
     await supabase
       .from('games')
-      .update({ status: 'negotiation' })
+      .update({ status: 'negotiation', timer_ends_at: timerTarget })
       .eq('id', game.id);
+    fetchAllData();
+  };
+
+  // Yönetici: Sayaca +1 Dakika ekle
+  const handleAddMinute = async () => {
+    const currentTarget = game?.timer_ends_at
+      ? Math.max(Date.now(), new Date(game.timer_ends_at).getTime())
+      : Date.now();
+    const newTarget = new Date(currentTarget + 60 * 1000).toISOString();
+    await supabase
+      .from('games')
+      .update({ timer_ends_at: newTarget })
+      .eq('id', game.id);
+    fetchAllData();
+  };
+
+  // Diplomasi Mesajı Gönderme
+  const handleSendMessage = async (e) => {
+    e.preventDefault();
+    if (!msgText.trim() || !selectedActorId) return;
+
+    setSendingMsg(true);
+    await supabase.from('messages').insert({
+      game_id: game.id,
+      round_number: game.current_round,
+      sender_actor_id: selectedActorId,
+      receiver_actor_id: msgReceiverId === 'ALL' ? null : msgReceiverId,
+      content: msgText.trim(),
+    });
+    setMsgText('');
+    setSendingMsg(false);
     fetchAllData();
   };
 
@@ -206,32 +287,42 @@ export default function GameRoomPage() {
     fetchAllData();
   };
 
-  // Yönetici: Turu hesapla ve sonuç ekranına geç
+  // Yönetici: Turu hesapla ve hikâye raporunu kaydet
   const handleEvaluateRound = async () => {
     const activeCard = cards.find((c) => c.round_number === game.current_round);
-    const evaluated = calculateRoundResults(
+    const { evaluatedActors, narrativeReport } = calculateRoundResults(
       actors,
       decisions,
       game.scenario_data,
-      activeCard
+      activeCard,
+      game.current_round
     );
 
-    const allNotes = [];
-    for (const item of evaluated) {
+    for (const item of evaluatedActors) {
       await supabase
         .from('actors')
-        .update({ stats: item.newStats })
+        .update({
+          stats: item.newStats,
+          history: item.updatedHistory,
+        })
         .eq('id', item.id);
-
-      item.notes.forEach((n) => {
-        allNotes.push(`${item.name}: ${n}`);
-      });
     }
 
-    setRoundSummaryNotes(allNotes);
+    const existingNarratives = Array.isArray(game.round_narrative)
+      ? game.round_narrative
+      : [];
+    const updatedNarratives = [
+      ...existingNarratives.filter((n) => n.round !== game.current_round),
+      narrativeReport,
+    ];
+
     await supabase
       .from('games')
-      .update({ status: 'results' })
+      .update({
+        status: 'results',
+        timer_ends_at: null,
+        round_narrative: updatedNarratives,
+      })
       .eq('id', game.id);
 
     fetchAllData();
@@ -283,79 +374,125 @@ export default function GameRoomPage() {
   }
 
   const currentActor = actors.find((a) => a.id === selectedActorId);
-  const scenarioActorDef = game.scenario_data?.actors?.find(
-    (sa) => sa.actor_key === currentActor?.actor_key
-  );
+  const availableChoices = currentActor
+    ? getAvailableChoicesForActor(game.scenario_data, currentActor, game.current_round)
+    : [];
   const currentCard = cards.find((c) => c.round_number === game.current_round);
   const myDecision = decisions.find((d) => d.actor_id === selectedActorId);
+
+  const latestReport = Array.isArray(game.round_narrative)
+    ? game.round_narrative.find((r) => r.round === game.current_round)
+    : null;
 
   const sortedByWealth = [...actors].sort(
     (a, b) => (b.stats?.para || 0) - (a.stats?.para || 0)
   );
 
+  // Oyuncunun görebileceği mesajlar (Herkese açık + Kendisine gelen + Kendisinin gönderdiği)
+  const visibleMessages = messages.filter((m) => {
+    if (isHost && projectorMode) return m.receiver_actor_id === null; // Projeksiyonda sadece açık bildiriler görünür
+    if (isHost && !selectedActorId) return true; // Yönetici isterse kulisleri izleyebilir
+    return (
+      m.receiver_actor_id === null ||
+      m.receiver_actor_id === selectedActorId ||
+      m.sender_actor_id === selectedActorId
+    );
+  });
+
+  const formatTimer = (sec) => {
+    if (sec === null) return null;
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${m}:${s < 10 ? '0' : ''}${s}`;
+  };
+
   return (
-    <main className="max-w-5xl mx-auto px-4 py-6 space-y-6">
+    <main className="max-w-6xl mx-auto px-4 py-6 space-y-6">
       {/* Üst Oda Barı */}
       <header className="bg-slate-900 border border-slate-800 rounded-2xl p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4">
         <div>
-          <div className="flex items-center gap-2.5 mb-1">
+          <div className="flex flex-wrap items-center gap-2 mb-1">
             <span className="px-2.5 py-0.5 rounded bg-indigo-500/20 border border-indigo-500/40 text-indigo-300 font-mono text-xs font-bold">
               ODA: {game.room_code}
             </span>
             <span className="px-2.5 py-0.5 rounded bg-slate-800 text-slate-300 text-xs font-medium">
               Tur {game.current_round} / {game.total_rounds}
             </span>
+            {secondsLeft !== null && game.status === 'negotiation' && (
+              <span
+                className={`px-2.5 py-0.5 rounded font-mono text-xs font-bold flex items-center gap-1 ${
+                  secondsLeft <= 30
+                    ? 'bg-red-500/20 text-red-300 animate-pulse'
+                    : 'bg-amber-500/20 text-amber-300'
+                }`}
+              >
+                <Clock className="w-3.5 h-3.5" />
+                {formatTimer(secondsLeft)}
+              </span>
+            )}
             {isHost && (
               <span className="px-2.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300 text-xs font-semibold">
-                Yönetici Modu
+                Yönetici
               </span>
             )}
           </div>
           <h1 className="text-lg sm:text-xl font-bold text-white">{game.title}</h1>
         </div>
 
-        <button
-          onClick={handleCopyInvite}
-          className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs sm:text-sm font-medium text-white transition"
-        >
-          {copied ? (
-            <>
-              <Check className="w-4 h-4 text-emerald-400" />
-              Davet Linki Kopyalandı
-            </>
-          ) : (
-            <>
-              <Copy className="w-4 h-4 text-indigo-400" />
-              Oyuncu Davet Linkini Kopyala
-            </>
+        <div className="flex items-center gap-2">
+          {isHost && (
+            <button
+              onClick={() => setProjectorMode(!projectorMode)}
+              className={`flex items-center gap-1.5 px-3 py-2.5 rounded-xl border text-xs font-medium transition ${
+                projectorMode
+                  ? 'bg-indigo-600 border-indigo-500 text-white'
+                  : 'bg-slate-800 border-slate-700 text-slate-300 hover:text-white'
+              }`}
+            >
+              <Monitor className="w-4 h-4" />
+              {projectorMode ? 'Projeksiyon Açık' : 'Projeksiyon Modu'}
+            </button>
           )}
-        </button>
+          <button
+            onClick={handleCopyInvite}
+            className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs sm:text-sm font-medium text-white transition"
+          >
+            {copied ? (
+              <>
+                <Check className="w-4 h-4 text-emerald-400" />
+                Link Kopyalandı
+              </>
+            ) : (
+              <>
+                <Copy className="w-4 h-4 text-indigo-400" />
+                Davet Linki
+              </>
+            )}
+          </button>
+        </div>
       </header>
 
       {/* DURUM 1: LOBİ (AKTÖR SEÇİMİ) */}
       {game.status === 'lobby' && (
         <section className="bg-slate-900/80 border border-slate-800 rounded-2xl p-6 space-y-6">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-800 pb-4">
-            <div>
-              <h2 className="text-xl font-bold text-white flex items-center gap-2">
-                <Users className="w-5 h-5 text-indigo-400" />
-                Aktör Seçimi ve Lobi
-              </h2>
-              <p className="text-slate-400 text-sm mt-1">
-                {game.scenario_data?.description}
-              </p>
-            </div>
+          <div className="border-b border-slate-800 pb-4">
+            <h2 className="text-xl font-bold text-white flex items-center gap-2">
+              <Users className="w-5 h-5 text-indigo-400" />
+              Aktör Seçimi ve Lobi
+            </h2>
+            <p className="text-slate-400 text-sm mt-1">
+              {game.scenario_data?.description}
+            </p>
           </div>
 
-          {/* Oyuncu İsmi Girişi */}
           {!currentActor && (
             <div className="max-w-md">
               <label className="block text-xs font-semibold uppercase text-slate-400 mb-1.5">
-                Katılımcı Adın / Rumuzun
+                Katılımcı Adın / Delegasyon İsmi
               </label>
               <input
                 type="text"
-                placeholder="Örn: Ahmet veya Delegasyon 1"
+                placeholder="Örn: Doğukan veya Dışişleri Heyeti"
                 value={playerNameInput}
                 onChange={(e) => setPlayerNameInput(e.target.value)}
                 className="w-full px-4 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white text-sm focus:outline-none focus:border-indigo-500"
@@ -363,7 +500,6 @@ export default function GameRoomPage() {
             </div>
           )}
 
-          {/* Aktör Kartları */}
           <div className="grid md:grid-cols-3 gap-4">
             {actors.map((actor) => {
               const isTaken = Boolean(actor.player_name);
@@ -399,9 +535,9 @@ export default function GameRoomPage() {
 
                   <div className="space-y-3 pt-3 border-t border-slate-800/80">
                     <div className="flex items-center justify-between text-xs text-slate-300">
-                      <span>Başlangıç Para:</span>
+                      <span>Başlangıç Kaynakları:</span>
                       <span className="font-mono font-bold text-amber-400">
-                        {actor.stats?.para}
+                        {actor.stats?.para} Para | {actor.stats?.itibar} İtibar
                       </span>
                     </div>
 
@@ -449,10 +585,12 @@ export default function GameRoomPage() {
           </div>
 
           <h2 className="text-2xl font-extrabold text-white">
-            Tur Kararlarından Önce Kritik Gelişme!
+            Yeni Tur Başlıyor: Kriz Masasında Kart Çekimi
           </h2>
           <p className="text-slate-400 max-w-xl mx-auto text-sm">
-            Her tur başında çekilen olay kartı, masadaki güç dengesini ve kararların ekonomik/diplomatik getirilerini değiştirir.
+            {game.current_round > 1
+              ? 'Önceki turda aldığınız kararlar yeni stratejik seçeneklerin önünü açtı! Şimdi bu turun olay kartı çekiliyor.'
+              : 'Her tur başında çekilen olay kartı, masadaki güç dengesini ve kararların getirilerini değiştirir.'}
           </p>
 
           {isHost ? (
@@ -477,9 +615,19 @@ export default function GameRoomPage() {
           {/* Açılan Olay Kartı Banner */}
           {currentCard && (
             <div className="bg-gradient-to-r from-amber-950/60 via-slate-900 to-slate-900 border border-amber-500/40 rounded-2xl p-5 sm:p-6">
-              <div className="flex items-center gap-2 text-amber-400 text-xs font-bold uppercase tracking-wider mb-1.5">
-                <Sparkles className="w-4 h-4" />
-                Aktif Olay Kartı — Tur {game.current_round}
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <div className="flex items-center gap-2 text-amber-400 text-xs font-bold uppercase tracking-wider">
+                  <Sparkles className="w-4 h-4" />
+                  Aktif Olay Kartı — Tur {game.current_round}
+                </div>
+                {isHost && (
+                  <button
+                    onClick={handleAddMinute}
+                    className="text-xs px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700"
+                  >
+                    +1 Dk Süre Ekle
+                  </button>
+                )}
               </div>
               <h2 className="text-xl font-extrabold text-white mb-2">
                 {currentCard.title}
@@ -493,117 +641,233 @@ export default function GameRoomPage() {
 
           <div className="grid lg:grid-cols-3 gap-6">
             {/* Sol 2 Kolon: Oyuncu Karar Paneli */}
-            <div className="lg:col-span-2 bg-slate-900 border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-5">
-              {currentActor ? (
-                <>
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-4">
-                    <div>
-                      <span className="text-xs text-indigo-400 font-semibold">
-                        Aktif Aktörün
-                      </span>
-                      <h3 className="text-xl font-bold text-white">
-                        {currentActor.name}
-                      </h3>
+            <div className="lg:col-span-2 space-y-6">
+              <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-5">
+                {currentActor ? (
+                  <>
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-4">
+                      <div>
+                        <span className="text-xs text-indigo-400 font-semibold">
+                          Aktif Aktörün
+                        </span>
+                        <h3 className="text-xl font-bold text-white">
+                          {currentActor.name}
+                        </h3>
+                      </div>
+                      <div className="flex items-center gap-2 text-xs font-mono">
+                        <span className="px-2.5 py-1 rounded bg-amber-500/15 text-amber-300 font-bold">
+                          Para: {currentActor.stats?.para}
+                        </span>
+                        <span className="px-2.5 py-1 rounded bg-sky-500/15 text-sky-300 font-bold">
+                          İtibar: {currentActor.stats?.itibar}
+                        </span>
+                        <span className="px-2.5 py-1 rounded bg-emerald-500/15 text-emerald-300 font-bold">
+                          İstikrar: {currentActor.stats?.istikrar}
+                        </span>
+                      </div>
                     </div>
-                    <div className="flex items-center gap-3 text-xs font-mono">
-                      <span className="px-2.5 py-1 rounded bg-amber-500/15 text-amber-300 font-bold">
-                        Para: {currentActor.stats?.para}
-                      </span>
-                      <span className="px-2.5 py-1 rounded bg-sky-500/15 text-sky-300 font-bold">
-                        İtibar: {currentActor.stats?.itibar}
-                      </span>
-                      <span className="px-2.5 py-1 rounded bg-emerald-500/15 text-emerald-300 font-bold">
-                        İstikrar: {currentActor.stats?.istikrar}
-                      </span>
-                    </div>
-                  </div>
 
-                  {/* Gizli Ajanda Kutusu */}
-                  <div className="p-4 rounded-xl bg-indigo-950/30 border border-indigo-500/30">
-                    <div className="flex items-center justify-between mb-1">
-                      <span className="text-xs font-bold uppercase text-indigo-300">
-                        Gizli Hedefin (Sadece Sana Özel)
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setShowSecret(!showSecret)}
-                        className="text-xs text-indigo-300 flex items-center gap-1"
-                      >
-                        {showSecret ? (
-                          <>
-                            <EyeOff className="w-3.5 h-3.5" /> Gizle
-                          </>
-                        ) : (
-                          <>
-                            <Eye className="w-3.5 h-3.5" /> Göster
-                          </>
-                        )}
-                      </button>
+                    {/* Önceki Tur Özeti Rozeti (2. tur ve sonrası) */}
+                    {Array.isArray(currentActor.history) &&
+                      currentActor.history.length > 0 && (
+                        <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-300">
+                          <span className="text-indigo-400 font-semibold">
+                            Önceki Hamlen:{' '}
+                          </span>
+                          {
+                            currentActor.history[currentActor.history.length - 1]
+                              .choice_label
+                          }{' '}
+                          — Yeni seçeneklerin bu hamlenin yarattığı konjonktüre göre güncellendi.
+                        </div>
+                      )}
+
+                    {/* Gizli Ajanda Kutusu */}
+                    <div className="p-4 rounded-xl bg-indigo-950/30 border border-indigo-500/30">
+                      <div className="flex items-center justify-between mb-1">
+                        <span className="text-xs font-bold uppercase text-indigo-300">
+                          Gizli Hedefin (Sadece Sana Özel)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setShowSecret(!showSecret)}
+                          className="text-xs text-indigo-300 flex items-center gap-1"
+                        >
+                          {showSecret ? (
+                            <>
+                              <EyeOff className="w-3.5 h-3.5" /> Gizle
+                            </>
+                          ) : (
+                            <>
+                              <Eye className="w-3.5 h-3.5" /> Göster
+                            </>
+                          )}
+                        </button>
+                      </div>
+                      {showSecret && (
+                        <p className="text-sm text-indigo-100">
+                          {currentActor.secret_goal}
+                        </p>
+                      )}
                     </div>
-                    {showSecret && (
-                      <p className="text-sm text-indigo-100">{currentActor.secret_goal}</p>
+
+                    {/* Karar Seçenekleri */}
+                    {myDecision?.is_locked ? (
+                      <div className="p-5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-center space-y-2">
+                        <Lock className="w-6 h-6 text-emerald-400 mx-auto" />
+                        <h4 className="font-bold text-white">
+                          {game.current_round}. Tur Kararın Kilitlendi!
+                        </h4>
+                        <p className="text-xs text-slate-300">
+                          Diğer aktörlerin kararlarını kilitlemesi bekleniyor. Aşağıdaki diplomasi kanalından müzakereye devam edebilirsin.
+                        </p>
+                      </div>
+                    ) : (
+                      <form onSubmit={handleLockDecision} className="space-y-3">
+                        <h4 className="text-sm font-bold text-white">
+                          {game.current_round}. Tur İçin Stratejik Kararını Seç:
+                        </h4>
+                        {availableChoices.map((choice) => (
+                          <label
+                            key={choice.id}
+                            onClick={() => setChosenChoiceId(choice.id)}
+                            className={`block p-4 rounded-xl border cursor-pointer transition ${
+                              chosenChoiceId === choice.id
+                                ? 'bg-indigo-600/20 border-indigo-500'
+                                : 'bg-slate-950 border-slate-800 hover:border-slate-700'
+                            }`}
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                              <span className="font-bold text-sm text-white">
+                                {choice.label}
+                              </span>
+                              <div className="flex items-center gap-1.5 text-[11px] font-mono">
+                                <span className="px-2 py-0.5 rounded bg-slate-900 text-amber-300">
+                                  Para {choice.baseEffect?.para >= 0 ? '+' : ''}
+                                  {choice.baseEffect?.para}
+                                </span>
+                                <span className="px-2 py-0.5 rounded bg-slate-900 text-sky-300">
+                                  İtibar {choice.baseEffect?.itibar >= 0 ? '+' : ''}
+                                  {choice.baseEffect?.itibar}
+                                </span>
+                              </div>
+                            </div>
+                            <p className="text-xs text-slate-400">{choice.desc}</p>
+                          </label>
+                        ))}
+
+                        <button
+                          type="submit"
+                          disabled={!chosenChoiceId || submitting}
+                          className="w-full mt-3 py-3.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white font-semibold text-sm flex items-center justify-center gap-2 transition"
+                        >
+                          <Lock className="w-4 h-4" />
+                          {submitting ? 'Kilitleniyor...' : 'Kararı Onayla ve Kilitle'}
+                        </button>
+                      </form>
                     )}
+                  </>
+                ) : (
+                  <div className="text-center py-8 text-slate-400 text-sm">
+                    {projectorMode
+                      ? 'Projeksiyon Modu Aktif: Aktörlerin karar süreci canlı takip ediliyor.'
+                      : 'Yönetici ekranındasın veya henüz bir aktör seçmedin.'}
                   </div>
+                )}
+              </div>
 
-                  {/* Karar Seçenekleri */}
-                  {myDecision?.is_locked ? (
-                    <div className="p-5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-center space-y-2">
-                      <Lock className="w-6 h-6 text-emerald-400 mx-auto" />
-                      <h4 className="font-bold text-white">
-                        {game.current_round}. Tur Kararın Kilitlendi!
-                      </h4>
-                      <p className="text-xs text-slate-300">
-                        Diğer aktörlerin kararlarını kilitlemesi bekleniyor. Diplomasi masasında müzakereye devam edebilirsin.
-                      </p>
-                    </div>
+              {/* GİZLİ DİPLOMASİ VE KULİS KANALI */}
+              <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                    <MessageSquare className="w-4 h-4 text-indigo-400" />
+                    Diplomasi Masası ve Gizli Telgraf Kanalı
+                  </h3>
+                  <span className="text-[11px] text-slate-400">
+                    Gizli mesajları yalnızca alıcı aktör görür
+                  </span>
+                </div>
+
+                <div className="h-44 overflow-y-auto space-y-2 p-3 rounded-xl bg-slate-950 border border-slate-800">
+                  {visibleMessages.length === 0 ? (
+                    <p className="text-xs text-slate-500 text-center py-12">
+                      Henüz diplomatik bir mesaj gönderilmedi. İttifak teklifi veya blöf için yazabilirsin.
+                    </p>
                   ) : (
-                    <form onSubmit={handleLockDecision} className="space-y-3">
-                      <h4 className="text-sm font-bold text-white">
-                        Bu Tur İçin Stratejik Kararını Seç:
-                      </h4>
-                      {(scenarioActorDef?.choices || []).map((choice) => (
-                        <label
-                          key={choice.id}
-                          onClick={() => setChosenChoiceId(choice.id)}
-                          className={`block p-4 rounded-xl border cursor-pointer transition ${
-                            chosenChoiceId === choice.id
-                              ? 'bg-indigo-600/20 border-indigo-500'
-                              : 'bg-slate-950 border-slate-800 hover:border-slate-700'
+                    visibleMessages.map((m) => {
+                      const sender = actors.find((a) => a.id === m.sender_actor_id);
+                      const receiver = actors.find((a) => a.id === m.receiver_actor_id);
+                      const isPrivate = Boolean(m.receiver_actor_id);
+                      return (
+                        <div
+                          key={m.id}
+                          className={`p-2.5 rounded-lg text-xs ${
+                            isPrivate
+                              ? 'bg-indigo-950/40 border border-indigo-500/30'
+                              : 'bg-slate-900 border border-slate-800'
                           }`}
                         >
-                          <div className="flex items-center justify-between mb-1">
-                            <span className="font-bold text-sm text-white">
-                              {choice.label}
+                          <div className="flex items-center justify-between mb-0.5">
+                            <span className="font-bold text-white">
+                              {sender?.name || 'Aktör'}
                             </span>
-                            <span className="text-xs font-mono px-2 py-0.5 rounded bg-slate-900 text-amber-300">
-                              Para {choice.baseEffect?.para >= 0 ? '+' : ''}
-                              {choice.baseEffect?.para}
+                            <span
+                              className={`text-[10px] px-1.5 py-0.5 rounded ${
+                                isPrivate
+                                  ? 'bg-indigo-500/20 text-indigo-300'
+                                  : 'bg-slate-800 text-slate-400'
+                              }`}
+                            >
+                              {isPrivate
+                                ? `Gizli -> ${receiver?.name}`
+                                : 'Herkese Açık Bildiri'}
                             </span>
                           </div>
-                          <p className="text-xs text-slate-400">{choice.desc}</p>
-                        </label>
-                      ))}
-
-                      <button
-                        type="submit"
-                        disabled={!chosenChoiceId || submitting}
-                        className="w-full mt-3 py-3.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white font-semibold text-sm flex items-center justify-center gap-2 transition"
-                      >
-                        <Lock className="w-4 h-4" />
-                        {submitting ? 'Kilitleniyor...' : 'Kararı Onayla ve Kilitle'}
-                      </button>
-                    </form>
+                          <p className="text-slate-300">{m.content}</p>
+                        </div>
+                      );
+                    })
                   )}
-                </>
-              ) : (
-                <div className="text-center py-10 text-slate-400 text-sm">
-                  Yönetici ekranındasın veya henüz bir aktör seçmedin. Sağ panelden aktör durumlarını takip edebilirsin.
                 </div>
-              )}
+
+                {currentActor && (
+                  <form onSubmit={handleSendMessage} className="flex flex-col sm:flex-row gap-2">
+                    <select
+                      value={msgReceiverId}
+                      onChange={(e) => setMsgReceiverId(e.target.value)}
+                      className="px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white"
+                    >
+                      <option value="ALL">📢 Herkese Açık Bildiri</option>
+                      {actors
+                        .filter((a) => a.id !== selectedActorId)
+                        .map((a) => (
+                          <option key={a.id} value={a.id}>
+                            🔒 Gizli: {a.name}
+                          </option>
+                        ))}
+                    </select>
+                    <input
+                      type="text"
+                      placeholder="Diplomatik teklifini veya mesajını yaz..."
+                      value={msgText}
+                      onChange={(e) => setMsgText(e.target.value)}
+                      className="flex-1 px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white focus:outline-none focus:border-indigo-500"
+                    />
+                    <button
+                      type="submit"
+                      disabled={sendingMsg || !msgText.trim()}
+                      className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-xs font-semibold flex items-center justify-center gap-1.5"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      Gönder
+                    </button>
+                  </form>
+                )}
+              </div>
             </div>
 
             {/* Sağ Kolon: Canlı Karar Takibi ve Yönetici Butonu */}
-            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4 h-fit">
               <h3 className="text-sm font-bold text-white flex items-center justify-between">
                 <span>Aktör Karar Durumu</span>
                 <span className="text-xs font-mono text-indigo-300">
@@ -645,7 +909,7 @@ export default function GameRoomPage() {
                     onClick={handleEvaluateRound}
                     className="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-sm transition"
                   >
-                    Turu Hesapla ve Sonuçları Aç
+                    Turu Hesapla ve Bülteni Yayınla
                   </button>
                 </div>
               )}
@@ -654,85 +918,157 @@ export default function GameRoomPage() {
         </div>
       )}
 
-      {/* DURUM 4: TUR SONUÇLARI */}
+      {/* DURUM 4: TUR SONUÇLARI (HABER BÜLTENİ VE GÜÇ DENGESİ) */}
       {game.status === 'results' && (
-        <section className="bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-6">
-          <div className="flex items-center justify-between border-b border-slate-800 pb-4">
-            <div>
-              <span className="text-xs font-bold uppercase text-emerald-400">
-                {game.current_round}. Tur Sonuç Raporu
-              </span>
-              <h2 className="text-2xl font-extrabold text-white">
-                Güncel Güç Dengesi ve Kazançlar
-              </h2>
-            </div>
-          </div>
-
-          <div className="grid md:grid-cols-3 gap-4">
-            {sortedByWealth.map((act, idx) => (
-              <div
-                key={act.id}
-                className="p-5 rounded-xl bg-slate-950 border border-slate-800 space-y-3"
-              >
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-mono px-2 py-0.5 rounded bg-slate-800 text-slate-300">
-                    #{idx + 1} Sıra
-                  </span>
-                  <span className="text-xs text-slate-400">
-                    {act.player_name || 'Atanmamış'}
-                  </span>
-                </div>
-                <h3 className="font-bold text-white text-base">{act.name}</h3>
-                <div className="space-y-1.5 text-xs font-mono pt-2 border-t border-slate-900">
-                  <div className="flex justify-between text-amber-300 font-bold">
-                    <span className="flex items-center gap-1">
-                      <Coins className="w-3.5 h-3.5" /> Para:
-                    </span>
-                    <span>{act.stats?.para}</span>
-                  </div>
-                  <div className="flex justify-between text-sky-300">
-                    <span className="flex items-center gap-1">
-                      <Award className="w-3.5 h-3.5" /> İtibar:
-                    </span>
-                    <span>{act.stats?.itibar}</span>
-                  </div>
-                  <div className="flex justify-between text-emerald-300">
-                    <span className="flex items-center gap-1">
-                      <Activity className="w-3.5 h-3.5" /> İstikrar:
-                    </span>
-                    <span>{act.stats?.istikrar}</span>
-                  </div>
-                </div>
+        <section className="space-y-6">
+          {/* Gazete Manşeti / Kriz Bülteni */}
+          {latestReport && (
+            <div className="bg-slate-900 border border-indigo-500/40 rounded-2xl p-6 sm:p-8 space-y-5">
+              <div className="flex items-center gap-2 text-indigo-400 text-xs font-bold uppercase tracking-widest">
+                <Newspaper className="w-4 h-4" />
+                Uluslararası Kriz Ajansı — {game.current_round}. Tur Bülteni
               </div>
-            ))}
-          </div>
 
-          {roundSummaryNotes.length > 0 && (
-            <div className="p-4 rounded-xl bg-slate-950/90 border border-slate-800 space-y-1.5">
-              <h4 className="text-xs font-bold uppercase text-indigo-300 mb-2">
-                Tur Analiz ve Etki Kayıtları
-              </h4>
-              {roundSummaryNotes.map((note, i) => (
-                <p key={i} className="text-xs text-slate-300">
-                  • {note}
-                </p>
+              <h2 className="text-2xl sm:text-3xl font-extrabold text-white leading-tight border-b border-slate-800 pb-4">
+                {latestReport.headline}
+              </h2>
+
+              {/* Aktörlerin Hamle Hikayeleri */}
+              <div className="space-y-3">
+                {latestReport.actorStories?.map((st, idx) => (
+                  <div
+                    key={idx}
+                    className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-2"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <span className="font-bold text-white text-sm">
+                          {st.actorName}
+                        </span>{' '}
+                        <span className="text-xs text-indigo-400 font-medium">
+                          → {st.choiceLabel}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2 text-xs font-mono">
+                        <span
+                          className={`px-2 py-0.5 rounded ${
+                            st.deltas.para >= 0
+                              ? 'bg-emerald-500/15 text-emerald-300'
+                              : 'bg-red-500/15 text-red-300'
+                          }`}
+                        >
+                          Para {st.deltas.para >= 0 ? '+' : ''}
+                          {st.deltas.para}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded ${
+                            st.deltas.itibar >= 0
+                              ? 'bg-sky-500/15 text-sky-300'
+                              : 'bg-red-500/15 text-red-300'
+                          }`}
+                        >
+                          İtibar {st.deltas.itibar >= 0 ? '+' : ''}
+                          {st.deltas.itibar}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded ${
+                            st.deltas.istikrar >= 0
+                              ? 'bg-amber-500/15 text-amber-300'
+                              : 'bg-red-500/15 text-red-300'
+                          }`}
+                        >
+                          İstikrar {st.deltas.istikrar >= 0 ? '+' : ''}
+                          {st.deltas.istikrar}
+                        </span>
+                      </div>
+                    </div>
+                    <p className="text-sm text-slate-300 leading-relaxed">
+                      {st.story}
+                    </p>
+                    {st.notes?.length > 0 && (
+                      <div className="text-xs text-amber-300/90 pt-1">
+                        {st.notes.join(' • ')}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+
+              {/* Çarpışma / Etkileşim Analizi */}
+              {latestReport.interactions?.length > 0 && (
+                <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 space-y-1.5">
+                  <h4 className="text-xs font-bold uppercase text-amber-400">
+                    Stratejik Çarpışma Analizi
+                  </h4>
+                  {latestReport.interactions.map((text, idx) => (
+                    <p key={idx} className="text-sm text-amber-100 leading-relaxed">
+                      {text}
+                    </p>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Güncel Güç Dengesi Kartları */}
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-5">
+            <h3 className="text-lg font-bold text-white">
+              {game.current_round}. Tur Sonu Güç Tablosu
+            </h3>
+
+            <div className="grid md:grid-cols-3 gap-4">
+              {sortedByWealth.map((act, idx) => (
+                <div
+                  key={act.id}
+                  className="p-5 rounded-xl bg-slate-950 border border-slate-800 space-y-3"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-mono px-2 py-0.5 rounded bg-slate-800 text-slate-300">
+                      #{idx + 1} Sıra
+                    </span>
+                    <span className="text-xs text-slate-400">
+                      {act.player_name || 'Atanmamış'}
+                    </span>
+                  </div>
+                  <h4 className="font-bold text-white text-base">{act.name}</h4>
+                  <div className="space-y-1.5 text-xs font-mono pt-2 border-t border-slate-900">
+                    <div className="flex justify-between text-amber-300 font-bold">
+                      <span className="flex items-center gap-1">
+                        <Coins className="w-3.5 h-3.5" /> Para:
+                      </span>
+                      <span>{act.stats?.para}</span>
+                    </div>
+                    <div className="flex justify-between text-sky-300">
+                      <span className="flex items-center gap-1">
+                        <Award className="w-3.5 h-3.5" /> İtibar:
+                      </span>
+                      <span>{act.stats?.itibar}</span>
+                    </div>
+                    <div className="flex justify-between text-emerald-300">
+                      <span className="flex items-center gap-1">
+                        <Activity className="w-3.5 h-3.5" /> İstikrar:
+                      </span>
+                      <span>{act.stats?.istikrar}</span>
+                    </div>
+                  </div>
+                </div>
               ))}
             </div>
-          )}
 
-          {isHost && (
-            <div className="flex justify-end pt-2">
-              <button
-                onClick={handleNextRoundOrFinish}
-                className="px-6 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-sm flex items-center gap-2 transition"
-              >
-                {game.current_round < game.total_rounds
-                  ? `${game.current_round + 1}. Tura Geç (Yeni Olay Kartı)`
-                  : 'Simülasyonu Tamamla ve Final Tablosunu Aç'}
-                <ArrowRight className="w-4 h-4" />
-              </button>
-            </div>
-          )}
+            {isHost && (
+              <div className="flex justify-end pt-2">
+                <button
+                  onClick={handleNextRoundOrFinish}
+                  className="px-6 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-sm flex items-center gap-2 transition"
+                >
+                  {game.current_round < game.total_rounds
+                    ? `${game.current_round + 1}. Tura Geç (Yeni Karar Ağacı & Kart)`
+                    : 'Simülasyonu Tamamla ve Final Tablosunu Aç'}
+                  <ArrowRight className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+          </div>
         </section>
       )}
 
@@ -745,55 +1081,71 @@ export default function GameRoomPage() {
               Simülasyon Tamamlandı
             </h2>
             <p className="text-slate-400 text-sm">
-              Tüm turlar sona erdi. İşte aktörlerin final ekonomik kazançları ve hedefleri:
+              Tüm turlar sona erdi. Aktörlerin karar geçmişi ve final durumları:
             </p>
           </div>
 
-          <div className="space-y-3">
+          <div className="space-y-4">
             {sortedByWealth.map((act, index) => (
               <div
                 key={act.id}
-                className={`p-4 sm:p-5 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${
+                className={`p-5 rounded-xl border space-y-3 ${
                   index === 0
                     ? 'bg-amber-500/10 border-amber-500/50'
                     : 'bg-slate-950 border-slate-800'
                 }`}
               >
-                <div className="space-y-1">
-                  <div className="flex items-center gap-2">
-                    <span className="text-sm font-extrabold text-amber-400">
-                      #{index + 1}
-                    </span>
-                    <h3 className="font-bold text-white text-base">{act.name}</h3>
-                    {act.player_name && (
-                      <span className="text-xs px-2 py-0.5 rounded bg-slate-800 text-slate-300">
-                        {act.player_name}
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2">
+                      <span className="text-sm font-extrabold text-amber-400">
+                        #{index + 1}
                       </span>
-                    )}
+                      <h3 className="font-bold text-white text-base">{act.name}</h3>
+                      {act.player_name && (
+                        <span className="text-xs px-2 py-0.5 rounded bg-slate-800 text-slate-300">
+                          {act.player_name}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-slate-400">
+                      <strong>Gizli Hedef:</strong> {act.secret_goal}
+                    </p>
                   </div>
-                  <p className="text-xs text-slate-400">
-                    <strong>Gizli Hedef:</strong> {act.secret_goal}
-                  </p>
+
+                  <div className="flex items-center gap-4 font-mono text-sm">
+                    <div className="text-right">
+                      <div className="text-[10px] uppercase text-slate-400">Final Para</div>
+                      <div className="text-lg font-extrabold text-amber-400">
+                        {act.stats?.para}
+                      </div>
+                    </div>
+                    <div className="text-right">
+                      <div className="text-[10px] uppercase text-slate-400">İtibar</div>
+                      <div className="font-bold text-sky-300">{act.stats?.itibar}</div>
+                    </div>
+                    <div className="text-right">
+                      <div className="text-[10px] uppercase text-slate-400">İstikrar</div>
+                      <div className="font-bold text-emerald-300">
+                        {act.stats?.istikrar}
+                      </div>
+                    </div>
+                  </div>
                 </div>
 
-                <div className="flex items-center gap-4 font-mono text-sm">
-                  <div className="text-right">
-                    <div className="text-[10px] uppercase text-slate-400">Final Para</div>
-                    <div className="text-lg font-extrabold text-amber-400">
-                      {act.stats?.para}
-                    </div>
+                {/* Karar Geçmişi */}
+                {Array.isArray(act.history) && act.history.length > 0 && (
+                  <div className="pt-2 border-t border-slate-800/80 flex flex-wrap gap-2">
+                    {act.history.map((h, i) => (
+                      <span
+                        key={i}
+                        className="text-[11px] px-2.5 py-1 rounded bg-slate-900 border border-slate-800 text-slate-300"
+                      >
+                        <strong>{h.round}. Tur:</strong> {h.choice_label}
+                      </span>
+                    ))}
                   </div>
-                  <div className="text-right">
-                    <div className="text-[10px] uppercase text-slate-400">İtibar</div>
-                    <div className="font-bold text-sky-300">{act.stats?.itibar}</div>
-                  </div>
-                  <div className="text-right">
-                    <div className="text-[10px] uppercase text-slate-400">İstikrar</div>
-                    <div className="font-bold text-emerald-300">
-                      {act.stats?.istikrar}
-                    </div>
-                  </div>
-                </div>
+                )}
               </div>
             ))}
           </div>
